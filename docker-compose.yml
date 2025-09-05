@@ -1,0 +1,129 @@
+version: '3.9'
+
+# Compose stack for a simple DW ETL:
+# - MinIO: object storage (raw + processed buckets)
+# - Airflow: orchestrates cleaning and loading steps
+# - ClickHouse: target analytical database
+# - event-listener: webhook to translate MinIO events into Airflow DAG runs
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-08-17T01-24-54Z
+    container_name: minio
+    # Expose console on 9001 for easy access
+    command: server /data --console-address :9001
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Console
+    volumes:
+      - minio-data:/data
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:23.12
+    container_name: clickhouse
+    ports:
+      - "8123:8123"   # HTTP
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-logs:/var/log/clickhouse-server
+
+  # One-shot setup container to create bucket(s) and attach MinIO event notifications
+  # Initializes MinIO: creates buckets and attaches webhook notifications
+  minio-setup:
+    image: minio/mc:latest
+    container_name: minio-setup
+    depends_on:
+      - minio
+      - event-listener
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
+      - MINIO_BUCKET_RAW=${MINIO_BUCKET_RAW:-playstore-raw-data}
+      - MINIO_BUCKET_PROCESSED=${MINIO_BUCKET_PROCESSED:-playstore-processed-data}
+    entrypoint: ["/bin/sh", "-lc"]
+    command: |
+      set -e
+      until /usr/bin/mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+        echo "Waiting for MinIO..."; sleep 2; done
+      # Configure webhook target index 1 to event-listener
+      /usr/bin/mc admin config set local notify_webhook:1 endpoint="http://event-listener:5000/minio" queue_limit="10"
+      /usr/bin/mc admin service restart local --json || true
+      # Reconnect after restart
+      until /usr/bin/mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+        echo "Waiting for MinIO after restart..."; sleep 2; done
+      # Create buckets (raw is the only one with events)
+      /usr/bin/mc mb -p local/$MINIO_BUCKET_RAW || true
+      /usr/bin/mc mb -p local/$MINIO_BUCKET_PROCESSED || true
+      # Verify webhook config
+      /usr/bin/mc admin config get local notify_webhook:1
+      # Register PUT events for the raw bucket
+      /usr/bin/mc event add local/$MINIO_BUCKET_RAW arn:minio:sqs::1:webhook --event put || true
+      # Make sure processed bucket has no event to avoid loops
+      /usr/bin/mc event remove local/$MINIO_BUCKET_PROCESSED --event put || true
+      /usr/bin/mc event list local/$MINIO_BUCKET_RAW || true
+      /usr/bin/mc event list local/$MINIO_BUCKET_PROCESSED || true
+      echo "MinIO buckets ready: $MINIO_BUCKET_RAW, $MINIO_BUCKET_PROCESSED"
+
+  # Receives MinIO webhooks and triggers Airflow DAG via REST API
+  # Receives MinIO events and triggers Airflow DAG runs
+  event-listener:
+    image: python:3.11-slim
+    container_name: event-listener
+    working_dir: /app
+    depends_on:
+      - minio
+    environment:
+      - AIRFLOW_API_URL=http://airflow:8080/api/v1
+      - AIRFLOW_API_USER=${AIRFLOW_API_USER:-api}
+      - AIRFLOW_API_PASSWORD=${AIRFLOW_API_PASSWORD:-api}
+      - TARGET_DAG_ID=google_play_dw_pipeline
+      - BUCKET_FILTER=${MINIO_BUCKET_RAW:-playstore-raw-data}
+    volumes:
+      - ./services/event-listener:/app
+    command: bash -lc "pip install -r requirements.txt && python app.py"
+
+  # Airflow orchestrator (standalone for demo simplicity)
+  airflow:
+    build: ./airflow
+    container_name: airflow
+    depends_on:
+      - minio
+      - clickhouse
+    command: bash -lc "airflow db init && airflow users create --username ${AIRFLOW_API_USER:-api} --firstname API --lastname User --role Admin --email api@example.com --password ${AIRFLOW_API_PASSWORD:-api} || true && exec airflow standalone"
+    environment:
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__CORE__EXECUTOR=SequentialExecutor
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
+      - AIRFLOW__API__AUTH_BACKENDS=airflow.api.auth.backend.basic_auth
+      - AIRFLOW__WEBSERVER__SECRET_KEY=${AIRFLOW_SECRET_KEY:-supersecret}
+      # App-specific env
+      - MINIO_ENDPOINT=${MINIO_ENDPOINT:-minio:9000}
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
+      - MINIO_BUCKET_RAW=${MINIO_BUCKET_RAW:-playstore-raw-data}
+      - MINIO_BUCKET_PROCESSED=${MINIO_BUCKET_PROCESSED:-playstore-processed-data}
+      - MINIO_SECURE=${MINIO_SECURE:-false}
+      - CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-clickhouse}
+      - CLICKHOUSE_NATIVE_PORT=${CLICKHOUSE_NATIVE_PORT:-9000}
+      - CLICKHOUSE_DB=${CLICKHOUSE_DB:-dw}
+      - CLICKHOUSE_USER=${CLICKHOUSE_USER:-default}
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-}
+    ports:
+      - "8080:8080"   # Airflow Web UI
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./data:/opt/airflow/data
+
+volumes:
+  minio-data:
+  clickhouse-data:
+  clickhouse-logs:
